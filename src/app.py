@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 
 from qdrant_client import QdrantClient
 
+from src.batch_processor import BatchProcessor
 
 
 @asynccontextmanager
@@ -30,6 +31,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         host=settings.qdrant_host,
         port=settings.qdrant_port,
     )
+    app.state.openai_client = AsyncOpenAI(
+        base_url=settings.base_url,
+        api_key=settings.openai_api_key,
+    )
+    app.state.batch_processor = BatchProcessor(
+        client=app.state.openai_client,
+        settings=settings,
+    )
+    await app.state.batch_processor.start()
 
     logger.info("сервис запущен")
     logger.info("base_url: %s", settings.base_url)
@@ -37,14 +47,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("max_tokens: %d", settings.max_tokens)
     logger.info("log_level: %s", settings.log_level)
     logger.info("debug: %s", settings.debug)
-
+    logger.info("batch_size: %d", settings.batch_size)
+    logger.info("batch_window_ms: %d", settings.batch_window_ms)
     yield
 
+    await app.state.batch_processor.stop()
+    await app.state.openai_client.close()
     app.state.qdrant_client.close()
-
-
-def get_qdrant_client(request: Request) -> QdrantClient:
-    return request.app.state.qdrant_client
 
 
 logger = logging.getLogger(__name__) 
@@ -211,6 +220,9 @@ def health(
     }
 
 
+def get_qdrant_client(request: Request) -> QdrantClient:
+    return request.app.state.qdrant_client
+
 @app.get("/rag/query")
 def rag_query(
     qdrant_client: Annotated[QdrantClient, Depends(get_qdrant_client)],
@@ -219,3 +231,48 @@ def rag_query(
     return {
         "collections": [collection.name for collection in collections.collections],
     }
+
+
+def get_batch_processor(request: Request) -> BatchProcessor:
+    return request.app.state.batch_processor
+
+
+def get_openai_client(request: Request) -> AsyncOpenAI:
+    return app.state.openai_client 
+
+
+@app.post("/chat/batch", response_model=ChatResponse)
+async def chat_batch(
+    request: ChatRequest,
+    batch_processor: Annotated[BatchProcessor, Depends(get_batch_processor)],
+) -> ChatResponse:
+    try:
+        started_at = time.perf_counter()
+        result = await batch_processor.submit(
+            messages=[message.model_dump() for message in request.messages],
+            model=request.model,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+        )
+
+        latency_ms = (time.perf_counter() - started_at) * 1000
+
+        return ChatResponse(
+            response=result.content,
+            tokens_used=result.tokens_used,
+            latency_ms=round(latency_ms, 2),
+            time_to_first_token=round(latency_ms, 2),
+        )
+
+    except OpenAIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"OpenAI API error: {exc}",
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error",
+        )
+    

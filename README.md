@@ -139,4 +139,20 @@ curl http://localhost:8000/chat \
 
 ### Задание 6 из 6
   uv run python scripts/measure_ttft.py
-  
+
+
+## Batching
+
+### Задание 2 из 5
+
+curl http://localhost:8000/chat/batch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Ответь одним коротким абзацем: зачем нужен batching?"
+      }
+    ],
+    "temperature": 0.2
+  }'
