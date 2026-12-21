@@ -1,0 +1,219 @@
+import json
+import logging
+import time
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated, Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.sse import EventSourceResponse, format_sse_event
+
+from openai import AsyncOpenAI, OpenAIError
+from pydantic import BaseModel, Field
+from src.settings import Settings, get_settings
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from qdrant_client import QdrantClient
+
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    logging.basicConfig(level=settings.log_level)
+    logger.setLevel(settings.log_level)
+
+    app.state.qdrant_client = QdrantClient(
+        host=settings.qdrant_host,
+        port=settings.qdrant_port,
+    )
+
+    logger.info("сервис запущен")
+    logger.info("base_url: %s", settings.base_url)
+    logger.info("default_model: %s", settings.default_model)
+    logger.info("max_tokens: %d", settings.max_tokens)
+    logger.info("log_level: %s", settings.log_level)
+    logger.info("debug: %s", settings.debug)
+
+    yield
+
+    app.state.qdrant_client.close()
+
+
+def get_qdrant_client(request: Request) -> QdrantClient:
+    return request.app.state.qdrant_client
+
+
+logger = logging.getLogger(__name__) 
+app = FastAPI(lifespan=lifespan)
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(
+        ...,
+        min_length=1,
+        max_length=4000,
+        description="Содержимое сообщения.",
+    )
+
+
+class ChatRequest(BaseModel):
+    messages: list[ChatMessage] = Field(
+        ...,
+        min_length=1,
+        max_length=100,
+        description="История сообщений диалога.",
+    )
+    model: str | None = None
+    max_tokens: int | None = None
+    temperature: float = Field(
+        default=0.7,
+        ge=0.0,
+        le=2.0,
+        description="Параметр случайности генерации.",
+    )
+
+
+class ChatResponse(BaseModel):
+    response: str
+    tokens_used: int
+    latency_ms: float
+
+
+def get_openai_client(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AsyncOpenAI:
+    """
+    Создаёт и возвращает асинхронный клиент OpenAI API.
+
+    Используется как dependency в FastAPI для внедрения клиента
+    в обработчики запросов.
+    """
+    return AsyncOpenAI(
+        base_url=settings.base_url,
+        api_key=settings.openai_api_key,
+    )
+
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat(
+    request: ChatRequest,
+    client: Annotated[AsyncOpenAI, Depends(get_openai_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ChatResponse:
+    """
+    Отправляет историю сообщений в языковую модель
+    и возвращает сгенерированный ответ.
+
+    Args:
+        request: Параметры запроса и история диалога.
+        client: Асинхронный клиент OpenAI API.
+
+    Returns:
+        ChatResponse: Ответ модели, количество использованных
+        токенов и время выполнения запроса.
+
+    Raises:
+        HTTPException:
+            - 502 при ошибке взаимодействия с OpenAI API.
+            - 500 при внутренних ошибках сервера.
+    """
+    try:
+        started_at = time.perf_counter()
+        response = await client.chat.completions.create(
+            model=request.model or settings.default_model,
+            messages=[message.model_dump() for message in request.messages],
+            temperature=request.temperature,
+            max_tokens=request.max_tokens or settings.max_tokens,
+        )
+
+        latency_ms = (time.perf_counter() - started_at) * 1000
+
+        message = response.choices[0].message
+        content = message.content or ""
+
+        tokens_used = 0
+        if response.usage is not None:
+            tokens_used = response.usage.total_tokens or 0
+
+        return ChatResponse(
+            response=content,
+            tokens_used=tokens_used,
+            latency_ms=round(latency_ms, 2),
+        )
+
+    except OpenAIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"OpenAI API error: {exc}",
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error",
+        )
+
+
+@app.get("/health")
+def health(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, str]:
+    # добавляем зависимость `settings`, чтобы сервис был в
+    # статусе `healthy` только в том случае, если с конфигом всё ок 
+    return {
+        "status": "ok",
+        "model": settings.default_model,
+    }
+
+
+@app.get("/rag/query")
+def rag_query(
+    qdrant_client: Annotated[QdrantClient, Depends(get_qdrant_client)],
+) -> dict[str, list[str]]:
+    collections = qdrant_client.get_collections()
+    return {
+        "collections": [collection.name for collection in collections.collections],
+    }
+
+
+@app.post("/chat/stream")
+async def chat_stream(
+    request: ChatRequest,
+    client: Annotated[AsyncOpenAI, Depends(get_openai_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EventSourceResponse:
+    async def token_generator() -> AsyncIterator[str | bytes]:
+        try:
+            stream = await client.chat.completions.create(
+                model=request.model or settings.default_model,
+                messages=[message.model_dump() for message in request.messages],
+                temperature=request.temperature,
+                max_tokens=request.max_tokens or settings.max_tokens,
+                stream=True,
+            )
+
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+
+                content = chunk.choices[0].delta.content
+                if content is None or not content:
+                    continue
+
+                yield format_sse_event(data_str=content)
+
+            yield format_sse_event(event="done", data_str="{}")
+
+        except OpenAIError as exc:
+            payload = json.dumps(
+                {"detail": str(exc)},
+                ensure_ascii=False,
+            )
+            yield format_sse_event(event="error", data_str=payload)
+
+    return EventSourceResponse(token_generator()) 

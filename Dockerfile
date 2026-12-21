@@ -1,22 +1,20 @@
-FROM python:3.13-slim-trixie AS builder
+FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim AS builder
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY pyproject.toml uv.lock ./
 
-RUN pip install --no-cache-dir -r requirements.txt
+RUN uv sync --frozen --no-dev
 
-FROM python:3.13-slim-trixie
+FROM python:3.13-slim-trixie AS runtime
 
 WORKDIR /app
 
-COPY --from=builder /usr/local/lib/python3.13/site-packages \
-                     /usr/local/lib/python3.13/site-packages
-COPY --from=builder /usr/local/bin \
-                     /usr/local/bin
+COPY --from=builder /app/.venv /app/.venv
+COPY src ./src
 
-COPY app.py .
+ENV PATH="/app/.venv/bin:$PATH"
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app:app", "--port", "8000", "--host", "0.0.0.0"]
+CMD ["uvicorn", "src.app:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,55 +1,85 @@
 # FastAPI
 
-## install
+## py install
+uv init 
+uv sync
 
-uv init && uv sync
+source .venv/bin/activate
 
 uv add "fastapi[standard]"
 uv add openai
-uv add dotenv
 uv add httpx
+uv add pydantic-settings
+
+uv add --dev pytest
+
+uv add qdrant-client
+
+uv add --dev httpx-sse
 
 
-## Powershell
-```
-.venv\Scripts\Activate.ps1
-$env:UV_NATIVE_TLS = "1"
-uv sync
+### remove
+uv remove pydantic-settings
 
-## run
-
-uvicorn main:app --reload
-uvicorn chat_server:app
-```
 
 ## ollama
-
 ollama run qwen2.5:7b
-
 BASE_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
 
-## curl
+## start
+uvicorn src.app:app --reload
+uv run uvicorn src.app:app --reload
 
-```
-curl.exe -X GET http://127.0.0.1:8000/
-curl -X GET http://127.0.0.1:8000/users/42
+> tests
+uv run pytest tests/test_settings.py -v
+curl http://localhost:8000/docs
 
-curl.exe -X POST http://127.0.0.1:8000/chat `  -H "Content-Type: application/json"`
--d "{\"message\": \"привет\"}"
-```
 
-## Docker
+## docker
+docker build -t fastapi-app:0.0.4 .
+docker run --rm --env-file=.env -p 8000:8000 fastapi-app:0.0.4
 
-docker build -f Dockerfile -t simple-app:1.0.0 .
+docker compose up
+docker compose up --build
+docker compose up -d --force-recreate api
 
-docker image ls
-docker image ls --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}"
+docker compose down
+docker compose down --volumes
 
-### app
-docker build -t fastapi-app:0.0.1 .
-docker run -p 8000:8000 --env-file=.env fastapi-app:0.0.1 
+> example
+docker run --env-file=.env -p 8000:8000 my-service
 
-docker build -t fastapi-app:0.0.2 .
-docker run -p 8000:8000 --env-file=.env fastapi-app:0.0.2
 
-docker image ls fastapi-app --format "table {{.Repository}}:{{.Tag}}\t{{.Size}}"
+## Docker Compose: поднимаем полный стек сервиса
+
+### Задание 5 из 6
+curl http://localhost:8000/rag/query
+
+> Создайте коллекцию
+curl -X PUT http://localhost:6333/collections/example_collection \
+  -H "Content-Type: application/json" \
+  -d '{
+    "vectors": {
+      "size": 4,
+      "distance": "Cosine"
+    }
+  }'
+
+docker compose down --volumes
+
+
+## Асинхронная обработка и streaming ответов
+
+### Задание 3 из 6
+
+curl -N http://localhost:8000/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Ответь одним коротким абзацем: зачем нужен streaming?"
+      }
+    ],
+    "temperature": 0.2
+  }'
