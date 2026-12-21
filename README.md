@@ -15,6 +15,7 @@ uv add --dev pytest
 
 uv add qdrant-client
 
+> специализированные инструменты для чтения SSE-потоков
 uv add --dev httpx-sse
 
 
@@ -42,6 +43,7 @@ docker run --rm --env-file=.env -p 8000:8000 fastapi-app:0.0.4
 docker compose up
 docker compose up --build
 docker compose up -d --force-recreate api
+docker compose up -d --build --force-recreate api
 
 docker compose down
 docker compose down --volumes
@@ -72,6 +74,7 @@ docker compose down --volumes
 
 ### Задание 3 из 6
 
+> get output
 curl -N http://localhost:8000/chat/stream \
   -H "Content-Type: application/json" \
   -d '{
@@ -83,3 +86,57 @@ curl -N http://localhost:8000/chat/stream \
     ],
     "temperature": 0.2
   }'
+
+> collect output
+  curl -sN http://localhost:8000/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Ответь: зачем нужен streaming?"
+      }
+    ],
+    "temperature": 0.2
+  }' | python3 -c 'import sys
+for line in sys.stdin:
+    if line.startswith("data: "):
+        text = line[6:].rstrip("\n")
+        if text != "{}":
+            print(text, end="", flush=True)
+print()'
+
+
+### Задание 4 из 6
+uv run python scripts/stream_chat.py "Ответь: зачем нужен streaming?"
+
+
+### Задание 5 из 6
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Ответь одним коротким абзацем: зачем нужен streaming?"
+      }
+    ],
+    "temperature": 0.2
+  }'
+
+  curl -N http://localhost:8000/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Ответь одним коротким абзацем: зачем нужен streaming?"
+      }
+    ],
+    "temperature": 0.2
+  }'
+
+
+### Задание 6 из 6
+  uv run python scripts/measure_ttft.py
+  

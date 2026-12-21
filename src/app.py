@@ -82,6 +82,7 @@ class ChatResponse(BaseModel):
     response: str
     tokens_used: int
     latency_ms: float
+    time_to_first_token: float 
 
 
 def get_openai_client(
@@ -105,23 +106,6 @@ async def chat(
     client: Annotated[AsyncOpenAI, Depends(get_openai_client)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ChatResponse:
-    """
-    Отправляет историю сообщений в языковую модель
-    и возвращает сгенерированный ответ.
-
-    Args:
-        request: Параметры запроса и история диалога.
-        client: Асинхронный клиент OpenAI API.
-
-    Returns:
-        ChatResponse: Ответ модели, количество использованных
-        токенов и время выполнения запроса.
-
-    Raises:
-        HTTPException:
-            - 502 при ошибке взаимодействия с OpenAI API.
-            - 500 при внутренних ошибках сервера.
-    """
     try:
         started_at = time.perf_counter()
         response = await client.chat.completions.create(
@@ -144,6 +128,7 @@ async def chat(
             response=content,
             tokens_used=tokens_used,
             latency_ms=round(latency_ms, 2),
+            time_to_first_token=round(latency_ms, 2),
         )
 
     except OpenAIError as exc:
@@ -156,7 +141,62 @@ async def chat(
         raise HTTPException(
             status_code=500,
             detail="Internal server error",
-        )
+        ) 
+
+
+@app.post("/chat/stream")
+async def chat_stream(
+    request: ChatRequest,
+    client: Annotated[AsyncOpenAI, Depends(get_openai_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> EventSourceResponse:
+    async def token_generator() -> AsyncIterator[str | bytes]:
+        started_at = time.perf_counter()
+        first_token_at: float | None = None
+
+        try:
+            stream = await client.chat.completions.create(
+                model=request.model or settings.default_model,
+                messages=[message.model_dump() for message in request.messages],
+                temperature=request.temperature,
+                max_tokens=request.max_tokens or settings.max_tokens,
+                stream=True,
+            )
+
+            async for chunk in stream:
+                if not chunk.choices:
+                    continue
+
+                content = chunk.choices[0].delta.content
+                if content is None or not content:
+                    continue
+
+                if first_token_at is None:
+                    first_token_at = time.perf_counter()
+
+                yield format_sse_event(data_str=content)
+
+            finished_at = time.perf_counter()
+
+            if first_token_at is None:
+                time_to_first_token = (finished_at - started_at) * 1000
+            else:
+                time_to_first_token = (first_token_at - started_at) * 1000
+
+            payload = json.dumps(
+                {"time_to_first_token": round(time_to_first_token, 2)},
+                ensure_ascii=False,
+            )
+            yield format_sse_event(event="done", data_str=payload)
+
+        except OpenAIError as exc:
+            payload = json.dumps(
+                {"detail": str(exc)},
+                ensure_ascii=False,
+            )
+            yield format_sse_event(event="error", data_str=payload)
+
+    return EventSourceResponse(token_generator())
 
 
 @app.get("/health")
@@ -179,41 +219,3 @@ def rag_query(
     return {
         "collections": [collection.name for collection in collections.collections],
     }
-
-
-@app.post("/chat/stream")
-async def chat_stream(
-    request: ChatRequest,
-    client: Annotated[AsyncOpenAI, Depends(get_openai_client)],
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> EventSourceResponse:
-    async def token_generator() -> AsyncIterator[str | bytes]:
-        try:
-            stream = await client.chat.completions.create(
-                model=request.model or settings.default_model,
-                messages=[message.model_dump() for message in request.messages],
-                temperature=request.temperature,
-                max_tokens=request.max_tokens or settings.max_tokens,
-                stream=True,
-            )
-
-            async for chunk in stream:
-                if not chunk.choices:
-                    continue
-
-                content = chunk.choices[0].delta.content
-                if content is None or not content:
-                    continue
-
-                yield format_sse_event(data_str=content)
-
-            yield format_sse_event(event="done", data_str="{}")
-
-        except OpenAIError as exc:
-            payload = json.dumps(
-                {"detail": str(exc)},
-                ensure_ascii=False,
-            )
-            yield format_sse_event(event="error", data_str=payload)
-
-    return EventSourceResponse(token_generator()) 
