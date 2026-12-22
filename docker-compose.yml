@@ -11,6 +11,10 @@ services:
       OLLAMA_HOST: http://docker.internal
       OPENAI_BASE_URL: http://docker.internal
       QDRANT_URL: http://qdrant:6333
+      HF_HOME: /cache/huggingface
+    volumes:
+      - ./rag-data:/app/rag-data:ro
+      - huggingface_cache:/cache/huggingface
     depends_on:
       - qdrant
     networks:
@@ -36,3 +40,4 @@ networks:
 
 volumes:
   qdrant_data:
+  huggingface_cache:

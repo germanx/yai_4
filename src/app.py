@@ -16,8 +16,6 @@ from src.settings import Settings, get_settings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from qdrant_client import QdrantClient
-
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
@@ -29,6 +27,14 @@ from src.rate_limit import (
     rate_limit_exceeded_handler,
 )
 
+import asyncio
+from pathlib import Path
+
+from qdrant_client import AsyncQdrantClient
+from sentence_transformers import SentenceTransformer
+
+from src.rag_pipeline import RAGPipeline, initialize_rag_collection
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -36,10 +42,30 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logging.basicConfig(level=settings.log_level)
     logger.setLevel(settings.log_level)
 
-    app.state.qdrant_client = QdrantClient(
+    app.state.qdrant_client = AsyncQdrantClient(
         host=settings.qdrant_host,
         port=settings.qdrant_port,
     )
+    app.state.llm_client = LLMClient(settings)
+    await initialize_rag_collection(
+        app.state.qdrant_client,
+        settings.rag_collection_name,
+        Path("rag-data/corpus.json"),
+        Path("rag-data/vecs.npy"),
+    )
+    embedding_model = await asyncio.to_thread(
+        SentenceTransformer,
+        settings.embedding_model_name,
+    )
+    app.state.rag_pipeline = RAGPipeline(
+        qdrant_client=app.state.qdrant_client,
+        embedding_model=embedding_model,
+        llm_client=app.state.llm_client,
+        collection_name=settings.rag_collection_name,
+        model_name=settings.default_model,
+        top_k=settings.rag_top_k,
+    )
+
     app.state.llm_client = LLMClient(settings)
     app.state.batch_processor = BatchProcessor(
         client=app.state.llm_client,
@@ -52,11 +78,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("default_model: %s", settings.default_model)
     logger.info("max_tokens: %d", settings.max_tokens)
     logger.info("max_concurrent_requests: %d", settings.max_concurrent_requests)
+    
     yield
 
     await app.state.batch_processor.stop()
     await app.state.llm_client.close()
-    app.state.qdrant_client.close()
+    await app.state.qdrant_client.close()
 
 
 logger = logging.getLogger(__name__) 
@@ -273,18 +300,34 @@ def health(
     }
 
 
-def get_qdrant_client(request: Request) -> QdrantClient:
-    return request.app.state.qdrant_client
-
-@app.get("/rag/query")
-def rag_query(
-    qdrant_client: Annotated[QdrantClient, Depends(get_qdrant_client)],
-) -> dict[str, list[str]]:
-    collections = qdrant_client.get_collections()
-    return {
-        "collections": [collection.name for collection in collections.collections],
-    }
-
-
 def get_openai_client(request: Request) -> AsyncOpenAI:
     return app.state.openai_client 
+
+
+
+
+def get_rag_pipeline(request: Request) -> RAGPipeline:
+    return request.app.state.rag_pipeline
+
+
+class RAGRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4000)
+
+
+class RAGSource(BaseModel):
+    text: str
+    score: float
+
+
+class RAGResponse(BaseModel):
+    answer: str
+    sources: list[RAGSource]
+
+
+@app.post("/rag/query", response_model=RAGResponse)
+async def rag_query(
+    payload: RAGRequest,
+    pipeline: Annotated[RAGPipeline, Depends(get_rag_pipeline)],
+) -> RAGResponse:
+    result = await pipeline.answer(payload.question)
+    return RAGResponse.model_validate(result) 

@@ -21,6 +21,9 @@ uv add --dev httpx-sse
 > rate-limiter
 uv add slowapi
 
+> rag
+uv add numpy torch sentence-transformers
+
 
 ### remove
 uv remove pydantic-settings
@@ -209,3 +212,14 @@ uv run python scripts/check_rate_limit.py
 
 ### Задание 6 из 6
 uv run pytest -s tests/test_rate_limit.py 
+
+
+## RAG
+curl -L -o corpus.json "https://code.s3.yandex.net/ai-engineer/Chroma%20%D0%B8%20Qdrant/corpus.json"
+uv run python scripts/simple_create_embeddings.py
+
+### Задание 2 из 3 - pipeline
+curl -X POST http://localhost:8000/rag/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Как передаётся токен авторизации при обращении к API?"}'
+  
