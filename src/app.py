@@ -35,6 +35,45 @@ from sentence_transformers import SentenceTransformer
 
 from src.rag_pipeline import RAGPipeline, initialize_rag_collection
 
+from typing import Annotated, Any, Literal
+from src.agents import AgentResult, SimpleReActAgent
+
+
+class AgentChatService:
+    """
+    Объект, который занимается правильным вызовом агента:
+    безопасно передает правильный контекст перед вызовом
+    """
+    def __init__(self, agent: SimpleReActAgent) -> None:
+        self._agent = agent
+        # Словарь `session_id` -> история сообщений
+        self._histories: dict[str, list[dict[str, Any]]] = {}
+        # Словарь `session_id` -> `Lock`
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def chat(
+        self,
+        session_id: str,
+        message: str,
+    ) -> AgentResult:
+        """
+        Метод берёт нужный Lock, и вызывает агента с правильной историей сообщений
+        """
+        lock = self._locks.setdefault(
+            session_id,
+            asyncio.Lock(),
+        )
+
+        async with lock:
+            history = self._histories.get(session_id)
+            result = await self._agent.run(
+                message,
+                history=history,
+            )
+            self._histories[session_id] = result.messages
+
+        return result
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -67,6 +106,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
 
     app.state.llm_client = LLMClient(settings)
+    agent = SimpleReActAgent(app.state.llm_client, settings)
+    app.state.agent_chat_service = AgentChatService(agent) 
+
     app.state.batch_processor = BatchProcessor(
         client=app.state.llm_client,
         settings=settings,
@@ -96,6 +138,23 @@ app.add_exception_handler(
     RateLimitExceeded,
     rate_limit_exceeded_handler,
 ) 
+
+
+# Запрос пользователя
+class AgentChatRequest(BaseModel):
+    # ID сессии передаётся пользователем
+    # Любая строка до 64 символов. Разрешена латиница, цифры, _ и -
+    session_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    )
+    message: str = Field(min_length=1, max_length=4000)
+
+# Ответ пользователю
+class AgentChatResponse(BaseModel):
+    answer: str
+
 
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
@@ -331,3 +390,25 @@ async def rag_query(
 ) -> RAGResponse:
     result = await pipeline.answer(payload.question)
     return RAGResponse.model_validate(result) 
+
+
+def get_agent_chat_service(
+    request: Request,
+) -> AgentChatService:
+    return request.app.state.agent_chat_service
+
+
+@app.post("/agent/chat", response_model=AgentChatResponse)
+async def agent_chat(
+    payload: AgentChatRequest,
+    service: Annotated[
+        AgentChatService,
+        Depends(get_agent_chat_service),
+    ],
+) -> AgentChatResponse:
+    result = await service.chat(
+        payload.session_id,
+        payload.message,
+    )
+    return AgentChatResponse(answer=result.answer)
+

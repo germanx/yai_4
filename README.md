@@ -24,6 +24,8 @@ uv add slowapi
 > rag
 uv add numpy torch sentence-transformers
 
+> user agent
+uv add langgraph
 
 ### remove
 uv remove pydantic-settings
@@ -225,3 +227,16 @@ curl -X POST http://localhost:8000/rag/query \
   
 ### Задание 3 из 3 - benchmark
   uv run python scripts/benchmark_rag.py
+
+## Agent
+BASE_URL=http://localhost:11434/v1 QDRANT_HOST=localhost uv run python -m src.agents
+
+### Задание 3 из 4
+
+curl -X POST http://localhost:8000/agent/chat \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "session_id": "return-demo",
+    "message": "Узнай срок возврата и удвой его."
+  }'
+  
