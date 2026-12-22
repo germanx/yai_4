@@ -7,6 +7,7 @@ from uuid import uuid4
 from openai import AsyncOpenAI
 
 from src.settings import Settings
+from src.llm_client import LLMClient
 
 
 @dataclass
@@ -35,11 +36,11 @@ class BatchProcessor:
     """
     Класс, который хранит очередь, запускает worker и принимает запросы через `submit()`
     """
-    def __init__(self, client: AsyncOpenAI, settings: Settings) -> None:
+    def __init__(self, client: LLMClient, settings: Settings) -> None:
         self.client = client
         self.settings = settings
         self.queue: asyncio.Queue[BatchItem] = asyncio.Queue()
-        self._task: asyncio.Task[None] | None = None
+        self._task: asyncio.Task[None] | None = None 
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._worker())
@@ -120,13 +121,12 @@ class BatchProcessor:
         batch: list[BatchItem],
     ) -> None:
         try:
-            response = await self.client.chat.completions.create(
+            response = await self.client.create_chat_completion(
                 model=model,
                 messages=self._build_batch_messages(batch),
                 temperature=temperature,
                 max_tokens=(max_tokens + 64) * len(batch),
             )
-
             message = response.choices[0].message
             content = message.content or "{}"
             parsed_results = self._parse_batch_response(content)
@@ -145,7 +145,6 @@ class BatchProcessor:
                         tokens_used=0,
                     )
                 )
-
         except Exception as exc:
             for item in batch:
                 item.future.set_exception(exc)

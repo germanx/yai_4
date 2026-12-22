@@ -18,7 +18,13 @@ from contextlib import asynccontextmanager
 
 from qdrant_client import QdrantClient
 
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+
+from src.llm_client import LLMClient
 from src.batch_processor import BatchProcessor
+from src.rate_limit import get_chat_rate_limit, get_limiter
+
 
 
 @asynccontextmanager
@@ -31,12 +37,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         host=settings.qdrant_host,
         port=settings.qdrant_port,
     )
-    app.state.openai_client = AsyncOpenAI(
-        base_url=settings.base_url,
-        api_key=settings.openai_api_key,
-    )
+    app.state.llm_client = LLMClient(settings)
     app.state.batch_processor = BatchProcessor(
-        client=app.state.openai_client,
+        client=app.state.llm_client,
         settings=settings,
     )
     await app.state.batch_processor.start()
@@ -45,20 +48,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("base_url: %s", settings.base_url)
     logger.info("default_model: %s", settings.default_model)
     logger.info("max_tokens: %d", settings.max_tokens)
-    logger.info("log_level: %s", settings.log_level)
-    logger.info("debug: %s", settings.debug)
-    logger.info("batch_size: %d", settings.batch_size)
-    logger.info("batch_window_ms: %d", settings.batch_window_ms)
+    logger.info("max_concurrent_requests: %d", settings.max_concurrent_requests)
     yield
 
     await app.state.batch_processor.stop()
-    await app.state.openai_client.close()
+    await app.state.llm_client.close()
     app.state.qdrant_client.close()
 
 
 logger = logging.getLogger(__name__) 
-app = FastAPI(lifespan=lifespan)
+limiter = get_limiter()
 
+app = FastAPI(lifespan=lifespan)
+app.state.limiter = limiter
+app.add_exception_handler(
+    RateLimitExceeded,
+    _rate_limit_exceeded_handler,
+) 
 
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
@@ -94,34 +100,27 @@ class ChatResponse(BaseModel):
     time_to_first_token: float 
 
 
-def get_openai_client(
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> AsyncOpenAI:
-    """
-    Создаёт и возвращает асинхронный клиент OpenAI API.
-
-    Используется как dependency в FastAPI для внедрения клиента
-    в обработчики запросов.
-    """
-    return AsyncOpenAI(
-        base_url=settings.base_url,
-        api_key=settings.openai_api_key,
-    )
+def get_llm_client(request: Request) -> LLMClient:
+    return request.app.state.llm_client
 
 
 @app.post("/chat", response_model=ChatResponse)
+@limiter.limit(get_chat_rate_limit)
 async def chat(
-    request: ChatRequest,
-    client: Annotated[AsyncOpenAI, Depends(get_openai_client)],
+    request: Request,
+    payload: ChatRequest,
+    llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> ChatResponse:
     try:
         started_at = time.perf_counter()
-        response = await client.chat.completions.create(
-            model=request.model or settings.default_model,
-            messages=[message.model_dump() for message in request.messages],
-            temperature=request.temperature,
-            max_tokens=request.max_tokens or settings.max_tokens,
+        response = await llm_client.create_chat_completion(
+            model=payload.model or settings.default_model,
+            messages=[
+                message.model_dump() for message in payload.messages
+            ],
+            temperature=payload.temperature,
+            max_tokens=payload.max_tokens or settings.max_tokens,
         )
 
         latency_ms = (time.perf_counter() - started_at) * 1000
@@ -154,9 +153,11 @@ async def chat(
 
 
 @app.post("/chat/stream")
+@limiter.limit(get_chat_rate_limit)
 async def chat_stream(
-    request: ChatRequest,
-    client: Annotated[AsyncOpenAI, Depends(get_openai_client)],
+    request: Request,
+    payload: ChatRequest,
+    llm_client: Annotated[LLMClient, Depends(get_llm_client)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> EventSourceResponse:
     async def token_generator() -> AsyncIterator[str | bytes]:
@@ -164,11 +165,13 @@ async def chat_stream(
         first_token_at: float | None = None
 
         try:
-            stream = await client.chat.completions.create(
-                model=request.model or settings.default_model,
-                messages=[message.model_dump() for message in request.messages],
-                temperature=request.temperature,
-                max_tokens=request.max_tokens or settings.max_tokens,
+            stream = await llm_client.create_chat_completion(
+                model=payload.model or settings.default_model,
+                messages=[
+                    message.model_dump() for message in payload.messages
+                ],
+                temperature=payload.temperature,
+                max_tokens=payload.max_tokens or settings.max_tokens,
                 stream=True,
             )
 
@@ -208,6 +211,52 @@ async def chat_stream(
     return EventSourceResponse(token_generator())
 
 
+def get_batch_processor(request: Request) -> BatchProcessor:
+    return request.app.state.batch_processor
+
+@app.post("/chat/batch", response_model=ChatResponse)
+@limiter.limit(get_chat_rate_limit)
+async def chat_batch(
+    request: Request,
+    payload: ChatRequest,
+    batch_processor: Annotated[
+        BatchProcessor,
+        Depends(get_batch_processor),
+    ],
+) -> ChatResponse:
+    try:
+        started_at = time.perf_counter()
+        result = await batch_processor.submit(
+            messages=[
+                message.model_dump() for message in payload.messages
+            ],
+            model=payload.model,
+            temperature=payload.temperature,
+            max_tokens=payload.max_tokens,
+        )
+
+        latency_ms = (time.perf_counter() - started_at) * 1000
+
+        return ChatResponse(
+            response=result.content,
+            tokens_used=result.tokens_used,
+            latency_ms=round(latency_ms, 2),
+            time_to_first_token=round(latency_ms, 2),
+        )
+
+    except OpenAIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"OpenAI API error: {exc}",
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error",
+        )
+
+
 @app.get("/health")
 def health(
     settings: Annotated[Settings, Depends(get_settings)],
@@ -233,46 +282,5 @@ def rag_query(
     }
 
 
-def get_batch_processor(request: Request) -> BatchProcessor:
-    return request.app.state.batch_processor
-
-
 def get_openai_client(request: Request) -> AsyncOpenAI:
     return app.state.openai_client 
-
-
-@app.post("/chat/batch", response_model=ChatResponse)
-async def chat_batch(
-    request: ChatRequest,
-    batch_processor: Annotated[BatchProcessor, Depends(get_batch_processor)],
-) -> ChatResponse:
-    try:
-        started_at = time.perf_counter()
-        result = await batch_processor.submit(
-            messages=[message.model_dump() for message in request.messages],
-            model=request.model,
-            temperature=request.temperature,
-            max_tokens=request.max_tokens,
-        )
-
-        latency_ms = (time.perf_counter() - started_at) * 1000
-
-        return ChatResponse(
-            response=result.content,
-            tokens_used=result.tokens_used,
-            latency_ms=round(latency_ms, 2),
-            time_to_first_token=round(latency_ms, 2),
-        )
-
-    except OpenAIError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"OpenAI API error: {exc}",
-        )
-
-    except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Internal server error",
-        )
-    

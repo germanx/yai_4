@@ -18,6 +18,9 @@ uv add qdrant-client
 > специализированные инструменты для чтения SSE-потоков
 uv add --dev httpx-sse
 
+> rate-limiter
+uv add slowapi
+
 
 ### remove
 uv remove pydantic-settings
@@ -156,3 +159,51 @@ curl http://localhost:8000/chat/batch \
     ],
     "temperature": 0.2
   }'
+
+
+### Задание 4 из 5 - Semaphore
+
+curl http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Ответь одним коротким абзацем: зачем нужен semaphore?"
+      }
+    ],
+    "temperature": 0.2
+  }'
+
+  curl -N http://localhost:8000/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Ответь одним коротким абзацем: зачем нужен semaphore?"
+      }
+    ],
+    "temperature": 0.2
+  }'
+
+  curl http://localhost:8000/chat/batch \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Ответь одним коротким абзацем: зачем нужен semaphore?"
+      }
+    ],
+    "temperature": 0.2
+  }'
+
+  ### Задание 5 из 5
+Теперь сравните три способа отправки запросов с помощью небольшого бенчмарка. Он покажет, сколько времени занимает обработка серии запросов и как меняются latency и throughput при последовательном, параллельном и батчевом запуске.
+
+
+## Rate Limiter
+
+### Задание 3 из 6
+uv run python scripts/check_rate_limit.py
