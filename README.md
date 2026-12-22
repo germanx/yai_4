@@ -223,3 +223,5 @@ curl -X POST http://localhost:8000/rag/query \
   -H "Content-Type: application/json" \
   -d '{"question": "Как передаётся токен авторизации при обращении к API?"}'
   
+### Задание 3 из 3 - benchmark
+  uv run python scripts/benchmark_rag.py
