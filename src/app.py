@@ -23,8 +23,11 @@ from slowapi.errors import RateLimitExceeded
 
 from src.llm_client import LLMClient
 from src.batch_processor import BatchProcessor
-from src.rate_limit import get_chat_rate_limit, get_limiter
-
+from src.rate_limit import (
+    get_chat_rate_limit,
+    get_limiter,
+    rate_limit_exceeded_handler,
+)
 
 
 @asynccontextmanager
@@ -60,10 +63,11 @@ logger = logging.getLogger(__name__)
 limiter = get_limiter()
 
 app = FastAPI(lifespan=lifespan)
+
 app.state.limiter = limiter
 app.add_exception_handler(
     RateLimitExceeded,
-    _rate_limit_exceeded_handler,
+    rate_limit_exceeded_handler,
 ) 
 
 class ChatMessage(BaseModel):

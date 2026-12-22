@@ -204,6 +204,8 @@ curl http://localhost:8000/chat \
 
 
 ## Rate Limiter
-
 ### Задание 3 из 6
 uv run python scripts/check_rate_limit.py
+
+### Задание 6 из 6
+uv run pytest -s tests/test_rate_limit.py 

@@ -27,9 +27,7 @@ class Settings(BaseSettings):
     
     max_concurrent_requests: int = 2 
     chat_rate_limit: str = "10/minute" 
-
-    # Добавьте лимит для chat-эндпоинтов
-    chat_rate_limit = None 
+    rate_limit_retry_after: int = 60 
 
     @field_validator("max_tokens")
     @classmethod
