@@ -2,7 +2,8 @@ import json
 import logging
 import time
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
@@ -37,6 +38,24 @@ from src.rag_pipeline import RAGPipeline, initialize_rag_collection
 
 from typing import Annotated, Any, Literal
 from src.agents import AgentResult, SimpleReActAgent
+
+import structlog
+from openai import (
+    APITimeoutError,
+    BadRequestError,
+    OpenAIError,
+    RateLimitError,
+)
+from starlette.responses import Response
+
+from src.logging_config import configure_logging
+
+
+configure_logging()
+# Старый логер, не трогаем
+logger = logging.getLogger(__name__)
+# Добавим новый, для обработки 
+request_logger = structlog.get_logger("http")
 
 
 class AgentChatService:
@@ -78,7 +97,7 @@ class AgentChatService:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    logging.basicConfig(level=settings.log_level)
+    # logging.basicConfig(level=settings.log_level)
     logger.setLevel(settings.log_level)
 
     app.state.qdrant_client = AsyncQdrantClient(
@@ -128,7 +147,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await app.state.qdrant_client.close()
 
 
-logger = logging.getLogger(__name__) 
 limiter = get_limiter()
 
 app = FastAPI(lifespan=lifespan)
@@ -138,6 +156,58 @@ app.add_exception_handler(
     RateLimitExceeded,
     rate_limit_exceeded_handler,
 ) 
+
+
+@app.middleware("http")
+async def log_http_request(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """Записывает итог обработки HTTP-запроса в структурированный лог.
+
+    Args:
+        request: Входящий HTTP-запрос.
+        call_next: Функция передачи запроса обработчику.
+
+    Returns:
+        HTTP-ответ приложения.
+    """
+
+    started_at = time.perf_counter()  # для замера latency
+
+    response: Response | None = None
+    request.state.model = None
+    request.state.generation_speed = None
+    request.state.prompt_tokens = None
+    request.state.completion_tokens = None
+    request.state.total_tokens = None
+    request.state.error_type = None
+
+    try:
+        # Вызов обработчика
+        response = await call_next(request)
+        return response
+    finally:
+        latency_ms = (time.perf_counter() - started_at) * 1000
+        status_code = response.status_code if response is not None else 500
+        error_type = request.state.error_type
+        if error_type is None and status_code == 429:
+            error_type = "rate_limit"
+
+        route = request.scope.get("route")
+        endpoint = getattr(route, "path", request.url.path)
+        request_logger.info(
+            "http_request_completed",
+            endpoint=endpoint,
+            latency_ms=round(latency_ms, 2),
+            model=request.state.model,
+            generation_speed=request.state.generation_speed,
+            prompt_tokens=request.state.prompt_tokens,
+            completion_tokens=request.state.completion_tokens,
+            total_tokens=request.state.total_tokens,
+            status_code=status_code,
+            error_type=error_type,
+        ) 
 
 
 # Запрос пользователя
@@ -192,54 +262,6 @@ class ChatResponse(BaseModel):
 
 def get_llm_client(request: Request) -> LLMClient:
     return request.app.state.llm_client
-
-
-@app.post("/chat", response_model=ChatResponse)
-@limiter.limit(get_chat_rate_limit)
-async def chat(
-    request: Request,
-    payload: ChatRequest,
-    llm_client: Annotated[LLMClient, Depends(get_llm_client)],
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> ChatResponse:
-    try:
-        started_at = time.perf_counter()
-        response = await llm_client.create_chat_completion(
-            model=payload.model or settings.default_model,
-            messages=[
-                message.model_dump() for message in payload.messages
-            ],
-            temperature=payload.temperature,
-            max_tokens=payload.max_tokens or settings.max_tokens,
-        )
-
-        latency_ms = (time.perf_counter() - started_at) * 1000
-
-        message = response.choices[0].message
-        content = message.content or ""
-
-        tokens_used = 0
-        if response.usage is not None:
-            tokens_used = response.usage.total_tokens or 0
-
-        return ChatResponse(
-            response=content,
-            tokens_used=tokens_used,
-            latency_ms=round(latency_ms, 2),
-            time_to_first_token=round(latency_ms, 2),
-        )
-
-    except OpenAIError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"OpenAI API error: {exc}",
-        )
-
-    except Exception:
-        raise HTTPException(
-            status_code=500,
-            detail="Internal server error",
-        ) 
 
 
 @app.post("/chat/stream")
@@ -303,6 +325,7 @@ async def chat_stream(
 
 def get_batch_processor(request: Request) -> BatchProcessor:
     return request.app.state.batch_processor
+
 
 @app.post("/chat/batch", response_model=ChatResponse)
 @limiter.limit(get_chat_rate_limit)
@@ -412,3 +435,112 @@ async def agent_chat(
     )
     return AgentChatResponse(answer=result.answer)
 
+
+# Добавили: преобразование исключений провайдера в категории из урока
+def classify_openai_error(exc: OpenAIError) -> str | None:
+    if isinstance(exc, APITimeoutError):
+        return "timeout"
+    if isinstance(exc, RateLimitError):
+        return "rate_limit"
+    if isinstance(exc, BadRequestError) and exc.code in {
+        "context_length_exceeded",
+        "context_window_exceeded",
+    }:
+        return "context_exceeded"
+    return None
+
+
+@app.post("/chat", response_model=ChatResponse)
+@limiter.limit(get_chat_rate_limit)
+async def chat(
+    request: Request,
+    payload: ChatRequest,
+    llm_client: Annotated[LLMClient, Depends(get_llm_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> ChatResponse:
+    # Добавили: заранее сохраняем запрошенную модель
+    requested_model = payload.model or settings.default_model
+    request.state.model = requested_model
+
+    try:
+        started_at = time.perf_counter()
+        response = await llm_client.create_chat_completion(
+            model=requested_model,
+            messages=[message.model_dump() for message in payload.messages],
+            temperature=payload.temperature,
+            max_tokens=payload.max_tokens or settings.max_tokens,
+        )
+        latency_ms = (time.perf_counter() - started_at) * 1000
+
+        # Добавили: провайдер может вернуть фактическую версию модели
+        response_model = getattr(response, "model", None)
+        if response_model is not None:
+            request.state.model = response_model
+
+        # Добавили: рассчитываем completion_tokens
+        completion_tokens = 0
+        if response.usage is not None:
+            request.state.prompt_tokens = getattr(
+                response.usage,
+                "prompt_tokens",
+                None,
+            )
+            completion_tokens = (
+                getattr(response.usage, "completion_tokens", 0) or 0
+            )
+            request.state.completion_tokens = completion_tokens
+            request.state.total_tokens = getattr(
+                response.usage,
+                "total_tokens",
+                None,
+            )
+        # Добавили: рассчитываем приблизительную скорость генерации
+        if completion_tokens > 0 and latency_ms > 0:
+            request.state.generation_speed = round(
+                completion_tokens / (latency_ms / 1000),
+                2,
+            )
+
+        # Добавили: классифицируем нарушение ожидаемого формата
+        try:
+            message = response.choices[0].message
+            content = message.content or ""
+            if not isinstance(content, str):
+                raise TypeError("content должен быть строкой")
+        except (AttributeError, IndexError, TypeError):
+            request.state.error_type = "invalid_response"
+            raise HTTPException(
+                status_code=502,
+                detail="Invalid response from model",
+            )
+
+        tokens_used = 0
+        if response.usage is not None:
+            tokens_used = response.usage.total_tokens or 0
+
+        return ChatResponse(
+            response=content,
+            tokens_used=tokens_used,
+            latency_ms=round(latency_ms, 2),
+            # Унаследованное ограничение текущей реализации:
+            # непотоковый endpoint не измеряет настоящий TTFT,
+            # поэтому здесь сохраняется полная задержка LLM-вызова
+            time_to_first_token=round(latency_ms, 2),
+        )
+
+    except OpenAIError as exc:
+        # Добавили: сохраняем категорию ошибки для middleware
+        request.state.error_type = classify_openai_error(exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"OpenAI API error: {exc}",
+        )
+    except HTTPException:
+        # Добавили: не заменяем уже классифицированную ошибку
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error",
+        )
+    

@@ -9,5 +9,6 @@ wheels/
 # Virtual environments
 .venv
 .env
+/logs
 
 .DS_Store

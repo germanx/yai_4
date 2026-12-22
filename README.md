@@ -5,6 +5,7 @@ uv init
 uv sync
 
 source .venv/bin/activate
+uv add --dev pip
 
 uv add "fastapi[standard]"
 uv add openai
@@ -26,6 +27,10 @@ uv add numpy torch sentence-transformers
 
 > user agent
 uv add langgraph
+
+> logs
+uv add structlog
+
 
 ### remove
 uv remove pydantic-settings
@@ -240,3 +245,22 @@ curl -X POST http://localhost:8000/agent/chat \
     "message": "Узнай срок возврата и удвой его."
   }'
   
+### Задание 4 из 4
+BASE_URL=http://localhost:11434/v1 QDRANT_HOST=localhost uv run python scripts/check_agent_sessions.py
+
+
+## Observability
+
+### Задание 3 из 4
+curl -X POST http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {"role": "user", "content": "Ответь одним словом: 2+2"}
+    ]
+  }'
+
+  tail -n 1 logs/app.jsonl
+
+### Задание 4 из 4
+BASE_URL=http://localhost:11434/v1 QDRANT_HOST=localhost uv run python scripts/analyze_llm_logs.py
