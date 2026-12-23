@@ -9,6 +9,9 @@ from langgraph.graph import END, START, StateGraph
 from src.llm_client import LLMClient
 from src.settings import Settings
 
+from langfuse import Langfuse, propagate_attributes
+
+
 # Системный промпт задаёт протокол ReAct для каждого шага графа
 # thought хранит явное рассуждение, а finish завершает цикл
 SYSTEM_PROMPT = (
@@ -185,6 +188,12 @@ class SimpleReActAgent:
         self._max_tokens = settings.max_tokens
         self._max_steps = max_steps
 
+        self._langfuse = Langfuse(
+            public_key=settings.langfuse_public_key,
+            secret_key=settings.langfuse_secret_key,
+            base_url=settings.langfuse_base_url,
+        )
+
         # Граф имеет цикл agent → tools → agent и две точки выхода
         # Собранный граф создаётся один раз и переиспользуется в сервисе
         builder = StateGraph(AgentState)
@@ -218,6 +227,7 @@ class SimpleReActAgent:
         self,
         message: str,
         history: list[dict[str, Any]] | None = None,
+        session_id: str | None = None,
     ) -> AgentResult:
         """Выполняет ход и возвращает обновлённую историю."""
         # копия защищает переданный список от изменения внутри агента
@@ -230,21 +240,31 @@ class SimpleReActAgent:
         # Один вызов run соответствует одной новой реплике пользователя
         messages.append({"role": "user", "content": message})
 
-        # steps и trace начинаются заново, а messages могут прийти из сессии
-        state = await self._graph.ainvoke(
-            {
-                "messages": messages,
-                "trace": [],
-                "steps": 0,
-                "max_steps": self._max_steps,
-                "final_answer": None,
-            }
-        )
+        # А тут добавляются новые контекстные менеджеры
+        with self._langfuse.start_as_current_observation(
+            name="agent-chat",
+            as_type="span",
+            input={"message": message},
+        ) as span:
+            with propagate_attributes(session_id=session_id):
+                # steps и trace начинаются заново, а messages могут прийти из сессии
+                state = await self._graph.ainvoke(
+                    {
+                        "messages": messages,
+                        "trace": [],
+                        "steps": 0,
+                        "max_steps": self._max_steps,
+                        "final_answer": None,
+                    }
+                )
 
-        answer = state["final_answer"]
-        if answer is None:
-            # Запасная ветка нужна, если провайдер проигнорировал tool_choice
-            answer = self._last_assistant_text(state["messages"])
+                answer = state["final_answer"]
+                if answer is None:
+                    # Запасная ветка нужна, если провайдер проигнорировал tool_choice
+                    answer = self._last_assistant_text(state["messages"])
+
+                # Обновляем спан перед возвращением результата
+                span.update(output={"answer": answer})
 
         return AgentResult(
             answer=answer,
@@ -252,23 +272,53 @@ class SimpleReActAgent:
             trace=state["trace"],
         )
 
-    async def _call_model(self, state: AgentState) -> dict[str, Any]:
-        # required заставляет модель выбирать действие или служебный finish
-        response = await self._llm_client.create_chat_completion(
-            model=self._model,
-            messages=state["messages"],
-            tools=TOOLS,
-            tool_choice="required",
-            temperature=0,
-            max_tokens=self._max_tokens,
-        )
-        message = response.choices[0].message
 
-        # Объект SDK превращается в словарь для хранения в сессии
+    async def _call_model(self, state: AgentState) -> dict[str, Any]:
+        # Добавляется новый контекстный менеджер
+        with self._langfuse.start_as_current_observation(
+            name="call-model",
+            as_type="generation",
+            model=self._model,
+            model_parameters={
+                "temperature": 0,
+                "max_tokens": self._max_tokens,
+            },
+            input={
+                "messages": state["messages"],
+                "tools": TOOLS,
+            },
+        ) as generation:
+            response = await self._llm_client.create_chat_completion(
+                model=self._model,
+                messages=state["messages"],
+                tools=TOOLS,
+                tool_choice="required",
+                temperature=0,
+                max_tokens=self._max_tokens,
+            )
+            message = response.choices[0].message
+
+            # Добавляем в `generation` информацию об ответе и расходе токенов
+            serialized = self._serialize_assistant_message(message)
+
+            usage_details: dict[str, int] = {}
+            if response.usage is not None:
+                usage_details = {
+                    "input": response.usage.prompt_tokens,
+                    "output": response.usage.completion_tokens,
+                    "total": response.usage.total_tokens,
+                }
+
+            generation.update(
+                output=serialized,
+                usage_details=usage_details,
+            )
+
         return {
-            "messages": [self._serialize_assistant_message(message)],
+            "messages": [serialized],
             "steps": state["steps"] + 1,
         }
+    
 
     async def _execute_tools(self, state: AgentState) -> dict[str, Any]:
         assistant_message = state["messages"][-1]
@@ -276,32 +326,44 @@ class SimpleReActAgent:
         trace: list[AgentStep] = []
         final_answer: str | None = None
 
-        # Каждый tool_call получает ответ с тем же tool_call_id
-        # Без парного tool-сообщения OpenAI-совместимый API отклонит историю
         for call in assistant_message.get("tool_calls", []):
             name = call["function"]["name"]
             call_id = call["id"]
+            raw_arguments = call["function"]["arguments"]
 
-            try:
-                arguments = json.loads(call["function"]["arguments"])
+            # Добавляем контекстный менеджер, записываем в него результат
+            with self._langfuse.start_as_current_observation(
+                name=name,
+                as_type="tool",
+                input={"arguments": raw_arguments},
+            ) as tool:
+                try:
+                    arguments = json.loads(raw_arguments)
+                    thought = str(arguments.pop("thought", ""))
 
-                # thought записывается в trace, но не передаётся функции
-                thought = str(arguments.pop("thought", ""))
+                    if name == "finish":
+                        final_answer = str(arguments.get("answer", ""))
+                        observation = "Итоговый ответ принят."
+                    else:
+                        function = TOOL_FUNCTIONS[name]
+                        observation = function(**arguments)
+                except (
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    json.JSONDecodeError,
+                ) as exc:
+                    thought = ""
+                    observation = (
+                        f"Инструмент не выполнен: {exc}"
+                    )
+                    tool.update(
+                        level="ERROR",
+                        status_message=str(exc),
+                    )
 
-                if name == "finish":
-                    # finish сохраняет финальный ответ и завершает ReAct-цикл
-                    final_answer = str(arguments.get("answer", ""))
-                    observation = "Итоговый ответ принят."
-                else:
-                    # Остальные имена разрешаются через безопасный реестр
-                    function = TOOL_FUNCTIONS[name]
-                    observation = function(**arguments)
-            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-                # Ошибка инструмента становится наблюдением, а не роняет граф
-                thought = ""
-                observation = f"Инструмент не выполнен: {exc}"
+                tool.update(output={"result": observation})
 
-            # trace нужен для объяснения и диагностики поведения агента
             trace.append(
                 AgentStep(
                     thought=thought,
@@ -309,8 +371,6 @@ class SimpleReActAgent:
                     observation=None if name == "finish" else observation,
                 )
             )
-
-            # id связывает результат с конкретным вызовом модели
             tool_messages.append(
                 {
                     "role": "tool",
@@ -319,16 +379,21 @@ class SimpleReActAgent:
                 }
             )
 
-        # После finish сохраняем assistant-сообщение для нового хода
-        # Так история остаётся валидной при следующем вызове run
         if final_answer is not None:
-            tool_messages.append({"role": "assistant", "content": final_answer})
+            tool_messages.append(
+                {"role": "assistant", "content": final_answer}
+            )
 
         return {
             "messages": tool_messages,
             "trace": trace,
             "final_answer": final_answer,
         }
+
+
+    def shutdown(self) -> None:
+        self._langfuse.shutdown() 
+    
 
     def _route_after_model(self, state: AgentState) -> str:
         # Отсутствие tool_calls означает обычный текстовый ответ модели

@@ -34,6 +34,8 @@ uv add structlog
 > user agent
 uv add prometheus-fastapi-instrumentator prometheus-client
 
+uv add "langfuse>=4,<5"
+
 ### remove
 uv remove pydantic-settings
 
@@ -299,3 +301,28 @@ http://localhost:3000/dashboards
 
 ### Задание 3 из 4
 docker compose up --force-recreate grafana
+
+
+## Langfuse
+
+### Получаем последнюю версию репозитория Langfuse
+git clone --depth=1 https://github.com/langfuse/langfuse.git
+cd langfuse
+
+### Запускаем сервисы Langfuse через Docker Compose
+docker compose up
+
+docker exec "$(docker ps --filter name=api --format '{{.ID}}' | head -n 1)" \
+  python -c "import urllib.request; print(
+      urllib.request.urlopen('http://host.docker.internal:3000').status
+  )"
+
+curl http://localhost:8000/agent/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "session_id": "langfuse-demo",
+    "message": "Сколько дней даётся на возврат товара?"
+  }'
+
+>>
+docker compose logs -n 50 api

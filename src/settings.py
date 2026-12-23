@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     embedding_model_name: str = "intfloat/multilingual-e5-base"
     rag_top_k: int = 3 
 
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_base_url: str = "http://host.docker.internal:3000" 
+
     @field_validator("max_tokens")
     @classmethod
     def validate_max_tokens(cls, v: int) -> int:

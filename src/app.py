@@ -67,9 +67,7 @@ class AgentChatService:
     """
     def __init__(self, agent: SimpleReActAgent) -> None:
         self._agent = agent
-        # Словарь `session_id` -> история сообщений
         self._histories: dict[str, list[dict[str, Any]]] = {}
-        # Словарь `session_id` -> `Lock`
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def chat(
@@ -77,9 +75,6 @@ class AgentChatService:
         session_id: str,
         message: str,
     ) -> AgentResult:
-        """
-        Метод берёт нужный Lock, и вызывает агента с правильной историей сообщений
-        """
         lock = self._locks.setdefault(
             session_id,
             asyncio.Lock(),
@@ -90,10 +85,11 @@ class AgentChatService:
             result = await self._agent.run(
                 message,
                 history=history,
+                session_id=session_id,  # Здесь находится единственное изменение в `AgentChatService`
             )
             self._histories[session_id] = result.messages
 
-        return result
+        return result 
 
 
 @asynccontextmanager
@@ -147,6 +143,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await app.state.batch_processor.stop()
     await app.state.llm_client.close()
     await app.state.qdrant_client.close()
+    agent.shutdown() 
 
 
 limiter = get_limiter()
