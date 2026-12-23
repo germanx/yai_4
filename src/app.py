@@ -47,8 +47,10 @@ from openai import (
     RateLimitError,
 )
 from starlette.responses import Response
-
 from src.logging_config import configure_logging
+
+from prometheus_fastapi_instrumentator import Instrumentator, metrics
+from src.metrics import observe_ai_metrics
 
 
 configure_logging()
@@ -208,6 +210,14 @@ async def log_http_request(
             status_code=status_code,
             error_type=error_type,
         ) 
+
+
+instrumentator = Instrumentator(
+    excluded_handlers=["/metrics"],
+)
+instrumentator.add(metrics.default())
+instrumentator.add(observe_ai_metrics())
+instrumentator.instrument(app).expose(app) 
 
 
 # Запрос пользователя

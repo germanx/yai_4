@@ -31,6 +31,8 @@ uv add langgraph
 > logs
 uv add structlog
 
+> user agent
+uv add prometheus-fastapi-instrumentator prometheus-client
 
 ### remove
 uv remove pydantic-settings
@@ -264,3 +266,32 @@ curl -X POST http://127.0.0.1:8000/chat \
 
 ### Задание 4 из 4
 BASE_URL=http://localhost:11434/v1 QDRANT_HOST=localhost uv run python scripts/analyze_llm_logs.py
+
+
+## Prometheus
+### Задание 3 из 4
+curl http://localhost:9000/metrics
+
+### Задание 4 из 4
+curl http://localhost:8000/metrics
+
+http://localhost:9090/
+
+curl -X POST http://localhost:8000/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {
+        "role": "user",
+        "content": "Сколько будет 2 + 2?"
+      }
+    ]
+  }'
+
+
+## Grafana
+Откройте http://localhost:3000. При первом локальном входе используйте имя пользователя admin и пароль admin: Grafana сразу предложит заменить стандартный пароль.
+Затем откройте http://localhost:3000/explore
+
+### Создание дашборда
+http://localhost:3000/dashboards

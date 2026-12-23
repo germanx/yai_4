@@ -36,9 +36,34 @@ services:
     networks:
       - api_network
 
+  prometheus:
+    image: prom/prometheus:v3.13.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - api_network
+
+  grafana:
+    image: grafana/grafana:13.1.0
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/dashboards:ro 
+    depends_on:
+      - prometheus
+    networks:
+      - api_network
+
 networks:
   api_network:
 
 volumes:
   qdrant_data:
   huggingface_cache:
+  prometheus_data:
+  grafana_data: 
