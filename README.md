@@ -295,3 +295,7 @@ curl -X POST http://localhost:8000/chat \
 
 ### Создание дашборда
 http://localhost:3000/dashboards
+
+
+### Задание 3 из 4
+docker compose up --force-recreate grafana
